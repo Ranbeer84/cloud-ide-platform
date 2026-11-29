@@ -468,14 +468,16 @@ else { console.error("unknown command " + command); process.exit(1); }
   # pause plus a graceful stop). `kubectl port-forward svc/...` may attach to one of those: /healthz still
   # answers, then the pod exits and the tunnel dies in the middle of the next step. So the forward goes to
   # one specific pod: the newest one that is Ready and not being deleted.
-  ready_pod() { # ready_pod APP_NAME -> the pod's name (nothing if there is none yet)
+  ready_pods() { # ready_pods APP_NAME -> the names of the pods that are serving now, newest first, one per line
     k -n "$SYSTEM_NS" get pods -l "app.kubernetes.io/name=$1" -o json 2> /dev/null | njs '
       d.items
         .filter((p) => !p.metadata.deletionTimestamp && p.status.phase === "Running"
           && (p.status.conditions || []).some((c) => c.type === "Ready" && c.status === "True"))
         .sort((a, b) => b.metadata.creationTimestamp.localeCompare(a.metadata.creationTimestamp))
-        .map((p) => p.metadata.name)[0]' || true
+        .map((p) => p.metadata.name)
+        .join("\n")' || true
   }
+  ready_pod() { ready_pods "$1" | sed -n '1p'; } # the newest one (sed reads to the end, so no broken pipe)
   start_forwards() {
     stop_forwards
     local api_pod=""
@@ -764,7 +766,8 @@ else { console.error("unknown command " + command); process.exit(1); }
 
   # ---- 5.0 pick (or create) the cluster, and isolate this run's kubeconfig ----
   if [ "$CREATE_KIND" = "1" ]; then
-    if kind get clusters 2> /dev/null | grep -qx "$KIND_NAME"; then
+    KIND_CLUSTERS="$(kind get clusters 2> /dev/null || true)"
+    if printf '%s\n' "$KIND_CLUSTERS" | grep -qx "$KIND_NAME"; then
       note "reusing the existing kind cluster ${KIND_NAME}"
     else
       KIND_CONFIG="kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\nnodes:\n- role: control-plane\n- role: worker\n- role: worker\n"
@@ -777,7 +780,8 @@ else { console.error("unknown command " + command); process.exit(1); }
       pass "created kind cluster ${KIND_NAME} (1 control-plane + 2 workers, CNI: ${KIND_CNI})"
     fi
   fi
-  kubectl config get-contexts -o name | grep -qx "$CONTEXT" || fail "kubectl context \"$CONTEXT\" does not exist"
+  KUBE_CONTEXTS="$(kubectl config get-contexts -o name)"
+  printf '%s\n' "$KUBE_CONTEXTS" | grep -qx "$CONTEXT" || fail "kubectl context \"$CONTEXT\" does not exist"
   # A kubeconfig holding only this context: nothing below can touch another cluster.
   kubectl config view --minify --flatten --context="$CONTEXT" > "$LOG_DIR/kubeconfig" || fail "could not read context $CONTEXT"
   chmod 600 "$LOG_DIR/kubeconfig"
@@ -1094,15 +1098,38 @@ else { console.error("unknown command " + command); process.exit(1); }
   KEEP_SID="$(create_session "$ALICE_TOKEN")" || fail "could not create the session that must survive the restart"; CREATED_SESSION_IDS+=("$KEEP_SID")
   STALE_SID="$(create_session "$ALICE_TOKEN")" || fail "could not create the session whose pod will vanish"; CREATED_SESSION_IDS+=("$STALE_SID")
   KEEP_UID="$(k -n "$SANDBOX_NS" get pod "sbx-${KEEP_SID}" -o jsonpath='{.metadata.uid}')"
+
+  # Stop the orchestrator completely while the evidence is arranged. A running orchestrator's idle reaper also
+  # removes records whose pod is gone, so with one running it can no longer be told which of the two cleaned up.
+  no_orchestrator_pods() { [ "$(k -n "$SYSTEM_NS" get pods -l app.kubernetes.io/name=live-orchestrator -o name | wc -l | tr -d ' ')" = "0" ]; }
+  stop_forwards
+  kr -n "$SYSTEM_NS" scale deploy/live-orchestrator --replicas=0 > /dev/null || fail "stopping the orchestrator"
+  wait_until 120 no_orchestrator_pods || fail "the orchestrator pods did not stop"
   kr -n "$SANDBOX_NS" delete pod "sbx-${STALE_SID}" --wait=true --ignore-not-found > /dev/null || fail "could not delete the stale session's pod"
   manager spawn p10orphan > /dev/null 2>&1 || fail "could not create the orphan sandbox"
   DIRECT_POD_NAMES=("sbx-p10orphan")
-  sleep 3
-  kr -n "$SYSTEM_NS" rollout restart deploy/live-orchestrator > /dev/null || fail "restarting the orchestrator"
-  kw -n "$SYSTEM_NS" rollout status deploy/live-orchestrator --timeout=300s > /dev/null || fail "the orchestrator did not come back after a restart"
+  sleep 3 # the orphan must be older than RECONCILE_GRACE_MS (1 s) to count as an orphan rather than a pod being spawned
+
+  # One replica first, so the reconciler runs once and its log lines are unambiguous; two again afterwards.
+  kr -n "$SYSTEM_NS" scale deploy/live-orchestrator --replicas=1 > /dev/null || fail "starting the orchestrator"
+  kw -n "$SYSTEM_NS" rollout status deploy/live-orchestrator --timeout=300s > /dev/null || fail "the orchestrator did not come back after being stopped"
   start_forwards
-  k -n "$SYSTEM_NS" logs -l app.kubernetes.io/name=live-orchestrator --tail=300 2> /dev/null | grep -q "reconciler complete" \
-    && pass "the reconciler ran when the orchestrator restarted" || fail "no reconciler run in the orchestrator logs"
+
+  # Collected into a file first: `kubectl logs | grep -q` ends with grep leaving at the first match and kubectl
+  # dying of a broken pipe, which `pipefail` reports as a failure although the line was found. Only the pods that
+  # are serving now are read, not old ones that logged their own start-up long ago.
+  : > "$LOG_DIR/orch-logs.txt"
+  for pod in $(ready_pods live-orchestrator); do
+    k -n "$SYSTEM_NS" logs "$pod" --tail=300 >> "$LOG_DIR/orch-logs.txt" 2>&1 || true
+  done
+  grep -q "reconciler complete" "$LOG_DIR/orch-logs.txt" \
+    && pass "the reconciler ran when the orchestrator started" || fail "no reconciler run in the orchestrator logs"
+  grep -qE "reconciler\.removed_stale_record.*\"sessionId\":\"${STALE_SID}\"" "$LOG_DIR/orch-logs.txt" \
+    && pass "the reconciler removed the record of the session whose pod had vanished" \
+    || fail "the reconciler did not report removing the stale record of ${STALE_SID} (see $LOG_DIR/orch-logs.txt)"
+  grep -qE "reconciler\.killed_orphan.*\"sessionId\":\"p10orphan\"" "$LOG_DIR/orch-logs.txt" \
+    && pass "the reconciler killed the orphan sandbox (a managed pod with no record)" \
+    || fail "the reconciler did not report killing the orphan pod (see $LOG_DIR/orch-logs.txt)"
   expect_status 200 "the healthy session survived the restart" GET "/api/sessions/${KEEP_SID}" "$ALICE_TOKEN"
   [ "$(k -n "$SANDBOX_NS" get pod "sbx-${KEEP_SID}" -o jsonpath='{.metadata.uid}')" = "$KEEP_UID" ] \
     && pass "and it is the same pod, still running (not recreated)" || fail "the healthy session's pod was replaced"
@@ -1111,6 +1138,7 @@ else { console.error("unknown command " + command); process.exit(1); }
   wait_until 60 pod_gone sbx-p10orphan && pass "the orphan sandbox (a managed pod with no record) was removed" || fail "the orphan pod is still there"
   DIRECT_POD_NAMES=()
   expect_status 200 "alice ends the surviving session" DELETE "/api/sessions/${KEEP_SID}" "$ALICE_TOKEN"
+  kr -n "$SYSTEM_NS" scale deploy/live-orchestrator --replicas=2 > /dev/null || fail "scaling the orchestrator back to 2 replicas"
   set_config RECONCILE_GRACE_MS=60000
   [ "$(k -n "$SANDBOX_NS" get pods,services,ingressroutes.traefik.io -l live.managed=true -o name | wc -l | tr -d ' ')" = "0" ] \
     && pass "no sandbox object is left in the cluster" || fail "sandbox objects were left behind"
