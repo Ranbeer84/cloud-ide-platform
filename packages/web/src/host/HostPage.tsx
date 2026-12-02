@@ -1,38 +1,56 @@
-import { useEffect, useRef, useState } from "react";
-import type { Session, SessionState } from "@live/shared-types";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
+import type { Session } from "@live/shared-types";
 import { useAuth } from "../auth/AuthContext";
 import { RequireAuth } from "../auth/Login";
 import { getSocket } from "../shared/socketClient";
+import { HostWorkspace } from "./HostWorkspace";
+import { useSandbox } from "./useSandbox";
 
-/** How often the host tells the orchestrator the sandbox is still in use. */
-const HEARTBEAT_INTERVAL_MS = 30_000;
-/** Consecutive failed heartbeats before the person is warned. */
-const HEARTBEAT_FAILURES_BEFORE_WARNING = 3;
-const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+/** How long to wait for the streaming server to acknowledge a new session before giving up. */
+const STREAMING_ACK_TIMEOUT_MS = 8_000;
 
-/** The sandbox session id when this page was opened from an orchestrator hostUrl (`/host?session=...`). */
-function readSandboxSessionFromUrl(): string | undefined {
-  const value = new URLSearchParams(window.location.search).get("session");
-  return value !== null && SESSION_ID_PATTERN.test(value) ? value : undefined;
+type ShareOutcome =
+  | { readonly ok: true; readonly session: Session }
+  | { readonly ok: false; readonly error: string };
+
+/** Asks the streaming server for a new session (and join code) for the host's socket. Never rejects. */
+function createShare(topic: string): Promise<ShareOutcome> {
+  return new Promise((resolve) => {
+    getSocket()
+      .timeout(STREAMING_ACK_TIMEOUT_MS)
+      .emit("session:create", { topic }, (timedOut, ack) => {
+        if (timedOut) {
+          resolve({ ok: false, error: "The streaming server did not answer. Check that it is running, then try again." });
+          return;
+        }
+        resolve(ack.ok ? { ok: true, session: ack.session } : { ok: false, error: ack.error });
+      });
+  });
 }
 
-function readStringField(body: unknown, field: string): string | undefined {
-  if (typeof body !== "object" || body === null) {
-    return undefined;
+/**
+ * Puts `?session=<id>` in the address, so refreshing the page reopens this sandbox (useSandbox adopts it) instead of
+ * orphaning it until the idle reaper takes it. The share code does not survive a refresh, but the sandbox does.
+ */
+function rememberSessionParam(id: string): void {
+  const url = new URL(window.location.href);
+  if (url.searchParams.get("session") !== id) {
+    url.searchParams.set("session", id);
+    window.history.replaceState(null, "", url);
   }
-  const value = (body as Record<string, unknown>)[field];
-  return typeof value === "string" ? value : undefined;
 }
 
-async function describeFailure(response: Response, fallback: string): Promise<string> {
-  try {
-    const body: unknown = await response.json();
-    const message = readStringField(body, "message") ?? readStringField(body, "error");
-    return message ? `${fallback}: ${message}` : `${fallback} (HTTP ${response.status}).`;
-  } catch {
-    return `${fallback} (HTTP ${response.status}).`;
+/** Removes `?session=<id>` from the address so a refresh does not try to reopen a sandbox that was just ended. */
+function dropSessionParam(): void {
+  const url = new URL(window.location.href);
+  if (url.searchParams.has("session")) {
+    url.searchParams.delete("session");
+    window.history.replaceState(null, "", url);
   }
 }
+
+const bannerStyle: CSSProperties = { margin: 0, padding: "0.3rem 0.75rem", fontSize: 13, fontFamily: "sans-serif" };
+const buttonStyle: CSSProperties = { cursor: "pointer" };
 
 /** The host screen. Everything on it needs a signed-in account (or auth disabled in development). */
 export function HostPage(): JSX.Element {
@@ -45,221 +63,227 @@ export function HostPage(): JSX.Element {
 
 function HostInterface(): JSX.Element {
   const { authFetch, user, logout } = useAuth();
+  const sandbox = useSandbox(authFetch);
   const [topic, setTopic] = useState("");
   const [session, setSession] = useState<Session | undefined>(undefined);
+  /** True once the streaming connection dropped: the server ended the session, so its code is dead. */
+  const [shareLost, setShareLost] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
-  /** The orchestrator's sandbox session. Its heartbeat keeps the idle reaper away. */
-  const [sandboxId, setSandboxId] = useState<string | undefined>(readSandboxSessionFromUrl);
-  const [heartbeatProblem, setHeartbeatProblem] = useState<string | undefined>(undefined);
   const sessionIdRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     const socket = getSocket();
-    socket.on("session:state", (updated) => {
+    const onState = (updated: Session): void => {
       if (updated.id === sessionIdRef.current) {
         setSession(updated);
       }
-    });
-    socket.on("session:error", (payload) => setError(payload.message));
+    };
+    const onError = (payload: { readonly message: string }): void => setError(payload.message);
+    // The server ends a session when its host's socket disconnects, even if the socket then reconnects.
+    const onDisconnect = (): void => {
+      if (sessionIdRef.current !== undefined) {
+        setShareLost(true);
+      }
+    };
+    socket.on("session:state", onState);
+    socket.on("session:error", onError);
+    socket.on("disconnect", onDisconnect);
     return () => {
-      socket.off("session:state");
-      socket.off("session:error");
+      socket.off("session:state", onState);
+      socket.off("session:error", onError);
+      socket.off("disconnect", onDisconnect);
     };
   }, []);
 
-  // Heartbeat: POST /api/sessions/:id/heartbeat now and then every 30 seconds
-  // for as long as the page holds a sandbox. The orchestrator reaps sandboxes
-  // that stay silent past its idle timeout, so a host who is only watching
-  // (no typing) must not lose the sandbox.
-  useEffect(() => {
-    if (sandboxId === undefined) {
-      return undefined;
-    }
-    const target = `/api/sessions/${encodeURIComponent(sandboxId)}/heartbeat`;
-    let cancelled = false;
-    let consecutiveFailures = 0;
-    let timer: number | undefined;
-
-    const stop = (): void => {
-      if (timer !== undefined) {
-        window.clearInterval(timer);
-        timer = undefined;
-      }
-    };
-
-    const beat = async (): Promise<void> => {
-      let failed = false;
-      try {
-        const response = await authFetch(target, { method: "POST" });
-        if (cancelled) {
-          return;
-        }
-        if (response.ok) {
-          consecutiveFailures = 0;
-          setHeartbeatProblem(undefined);
-          return;
-        }
-        if (response.status === 404) {
-          stop();
-          setHeartbeatProblem("The sandbox no longer exists: it was ended or timed out.");
-          return;
-        }
-        if (response.status === 401) {
-          // authFetch has already signed the person out; RequireAuth shows the sign-in form.
-          stop();
-          return;
-        }
-        failed = true;
-      } catch {
-        failed = true;
-      }
-      if (cancelled || !failed) {
-        return;
-      }
-      consecutiveFailures += 1;
-      if (consecutiveFailures >= HEARTBEAT_FAILURES_BEFORE_WARNING) {
-        setHeartbeatProblem("Cannot reach the orchestrator. The sandbox may be shut down if this continues.");
-      }
-    };
-
-    void beat();
-    timer = window.setInterval(() => {
-      void beat();
-    }, HEARTBEAT_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      stop();
-    };
-  }, [sandboxId, authFetch]);
-
-  async function ensureSandbox(): Promise<string | undefined> {
-    if (sandboxId !== undefined) {
-      return sandboxId;
-    }
-    const response = await authFetch("/api/sessions", { method: "POST" });
-    if (!response.ok) {
-      if (response.status !== 401) {
-        setError(await describeFailure(response, "Could not start a sandbox"));
-      }
-      return undefined;
-    }
-    const created = readStringField(await response.json(), "sessionId");
-    if (created === undefined) {
-      setError("The orchestrator returned an unexpected response.");
-      return undefined;
-    }
-    setSandboxId(created);
-    return created;
+  function adoptSession(next: Session): void {
+    sessionIdRef.current = next.id;
+    setSession(next);
+    setShareLost(false);
   }
 
   async function handleCreate(): Promise<void> {
-    if (!topic.trim()) {
+    const trimmed = topic.trim();
+    if (!trimmed) {
       setError("Enter a topic before creating a session.");
       return;
     }
     setBusy(true);
     setError(undefined);
     try {
-      const sandbox = await ensureSandbox();
-      if (sandbox === undefined) {
+      // sandbox.error / sandbox.agentProblem explain it when this comes back empty.
+      const ready = await sandbox.ensure();
+      if (ready === undefined) {
         return;
       }
-      getSocket().emit("session:create", { topic: topic.trim() }, (ack) => {
-        if (ack.ok) {
-          sessionIdRef.current = ack.session.id;
-          setSession(ack.session);
-          setError(undefined);
-        } else {
-          setError(ack.error);
-        }
-      });
-    } catch {
-      setError("Could not reach the orchestrator. Check your connection and try again.");
+      rememberSessionParam(ready.view.sessionId);
+      const outcome = await createShare(trimmed);
+      if (outcome.ok) {
+        adoptSession(outcome.session);
+      } else {
+        setError(outcome.error);
+      }
     } finally {
       setBusy(false);
     }
   }
 
-  function endSandbox(): void {
-    const id = sandboxId;
-    if (id === undefined) {
+  async function handleShareAgain(): Promise<void> {
+    if (session === undefined) {
       return;
     }
-    setSandboxId(undefined);
-    setHeartbeatProblem(undefined);
-    authFetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" }).catch(() => {
-      // Best effort: anything left behind is reaped when the heartbeat stops.
+    setBusy(true);
+    setError(undefined);
+    try {
+      const outcome = await createShare(session.topic);
+      if (outcome.ok) {
+        adoptSession(outcome.session);
+      } else {
+        setError(outcome.error);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleGoLive(): void {
+    if (session === undefined) {
+      return;
+    }
+    getSocket().emit("session:update", { sessionId: session.id, patch: { state: "live" } }, (ack) => {
+      if (ack.ok) {
+        setSession(ack.session);
+      } else {
+        setError(ack.error);
+      }
     });
   }
 
-  function handleSetState(next: SessionState): void {
-    if (!session) return;
-    getSocket().emit(
-      "session:update",
-      { sessionId: session.id, patch: { state: next } },
-      (ack) => {
+  /** Ends the share (best effort) and deletes the sandbox. The workspace calls this after the person confirms. */
+  function handleEnd(): void {
+    if (session !== undefined && !shareLost && session.state !== "ended") {
+      getSocket().emit("session:update", { sessionId: session.id, patch: { state: "ended" } }, (ack) => {
         if (ack.ok) {
           setSession(ack.session);
-          if (next === "ended") {
-            endSandbox();
-          }
-        } else {
-          setError(ack.error);
         }
-      },
+      });
+    }
+    setSession((current) => (current === undefined ? current : { ...current, state: "ended" }));
+    sandbox.end();
+    dropSessionParam();
+  }
+
+  /** Back to the start: ends anything still running and clears the page. */
+  function handleStartOver(): void {
+    if (session !== undefined && !shareLost && session.state !== "ended") {
+      getSocket().emit("session:update", { sessionId: session.id, patch: { state: "ended" } }, () => undefined);
+    }
+    sandbox.end();
+    sessionIdRef.current = undefined;
+    setSession(undefined);
+    setShareLost(false);
+    setError(undefined);
+    dropSessionParam();
+  }
+
+  const shownError = error ?? sandbox.error;
+  const { sandbox: sandboxView, endpoints } = sandbox;
+
+  const signedInAs = user ? `Signed in as ${user.username} ` : null;
+
+  // 1. Workspace: a live session and a sandbox this browser can reach.
+  if (
+    session !== undefined &&
+    session.state !== "ended" &&
+    sandboxView !== undefined &&
+    endpoints !== undefined &&
+    sandbox.agentProblem === undefined
+  ) {
+    return (
+      <div style={{ position: "fixed", inset: 0, display: "flex", flexDirection: "column", background: "#16181d" }}>
+        <div style={{ ...bannerStyle, display: "flex", justifyContent: "flex-end", alignItems: "center", gap: "0.5rem", color: "#999", fontSize: 12 }}>
+          {signedInAs}
+          <button style={buttonStyle} onClick={logout}>
+            Sign out
+          </button>
+        </div>
+        {shareLost && (
+          <p role="alert" style={{ ...bannerStyle, color: "#d7ba7d" }}>
+            Lost the connection to the streaming server, so viewers were disconnected and the share code no longer works.
+            Your sandbox is unaffected.{" "}
+            <button style={buttonStyle} onClick={() => void handleShareAgain()} disabled={busy}>
+              {busy ? "Starting…" : "Share again"}
+            </button>
+          </p>
+        )}
+        {sandbox.heartbeatProblem && <p style={{ ...bannerStyle, color: "darkorange" }}>{sandbox.heartbeatProblem}</p>}
+        {shownError && <p role="alert" style={{ ...bannerStyle, color: "#f48771" }}>{shownError}</p>}
+        <div style={{ flex: 1, minHeight: 0 }}>
+          <HostWorkspace
+            session={session}
+            shareActive={!shareLost}
+            sandbox={sandboxView}
+            endpoints={endpoints}
+            onGoLive={handleGoLive}
+            onEnd={handleEnd}
+          />
+        </div>
+      </div>
     );
   }
 
+  // 2. A session existed but it ended, or the sandbox behind it is gone.
+  if (session !== undefined) {
+    const reason =
+      session.state === "ended"
+        ? "This session has ended."
+        : (sandbox.heartbeatProblem ?? sandbox.agentProblem ?? "Your sandbox is no longer available.");
+    return (
+      <main style={{ fontFamily: "sans-serif", padding: "2rem", maxWidth: 480 }}>
+        <p style={{ textAlign: "right", fontSize: "0.85rem" }}>
+          {signedInAs}
+          <button onClick={logout}>Sign out</button>
+        </p>
+        <h1>Host a Session</h1>
+        <p>{reason}</p>
+        <button onClick={handleStartOver}>Start a new session</button>
+      </main>
+    );
+  }
+
+  // 3. Setup: no session yet.
   return (
     <main style={{ fontFamily: "sans-serif", padding: "2rem", maxWidth: 480 }}>
       <p style={{ textAlign: "right", fontSize: "0.85rem" }}>
-        {user ? `Signed in as ${user.username} ` : null}
+        {signedInAs}
         <button onClick={logout}>Sign out</button>
       </p>
       <h1>Host a Session</h1>
 
-      {!session && (
-        <div>
-          <input
-            value={topic}
-            onChange={(e) => setTopic(e.target.value)}
-            placeholder="Session topic"
-            style={{ padding: "0.5rem", width: "100%", marginBottom: "0.5rem" }}
-          />
-          <button onClick={() => void handleCreate()} disabled={busy}>
-            {busy ? "Starting…" : "Create session"}
-          </button>
+      <div>
+        <input
+          value={topic}
+          onChange={(e) => setTopic(e.target.value)}
+          placeholder="Session topic"
+          style={{ padding: "0.5rem", width: "100%", marginBottom: "0.5rem" }}
+        />
+        <button onClick={() => void handleCreate()} disabled={busy || sandbox.starting}>
+          {busy || sandbox.starting ? "Starting…" : "Create session"}
+        </button>
+      </div>
+
+      {sandboxView !== undefined && sandbox.agentProblem === undefined && <p>Using sandbox {sandboxView.sessionId}.</p>}
+
+      {sandboxView !== undefined && sandbox.agentProblem !== undefined && (
+        <div role="alert" style={{ marginTop: "1rem", padding: "0.75rem", border: "1px solid darkorange" }}>
+          <p style={{ marginTop: 0 }}>{sandbox.agentProblem}</p>
+          <button onClick={() => void sandbox.recheck()}>Retry connection</button>{" "}
+          <button onClick={() => sandbox.end()}>End sandbox</button>
         </div>
       )}
 
-      {session && (
-        <div>
-          <p>
-            Share this code with viewers: <strong style={{ fontSize: "1.5rem" }}>{session.code}</strong>
-          </p>
-          <p>Topic: {session.topic}</p>
-          <p>State: {session.state}</p>
-          <p>Viewers connected: {session.viewerCount}</p>
-          {sandboxId !== undefined && <p>Sandbox: {sandboxId}</p>}
-          <button
-            onClick={() => handleSetState("live")}
-            disabled={session.state === "live"}
-          >
-            Go live
-          </button>{" "}
-          <button
-            onClick={() => handleSetState("ended")}
-            disabled={session.state === "ended"}
-          >
-            End session
-          </button>
-        </div>
-      )}
-
-      {heartbeatProblem && <p style={{ color: "darkorange" }}>{heartbeatProblem}</p>}
-      {error && <p style={{ color: "crimson" }}>{error}</p>}
+      {sandbox.heartbeatProblem && <p style={{ color: "darkorange" }}>{sandbox.heartbeatProblem}</p>}
+      {shownError && <p style={{ color: "crimson" }}>{shownError}</p>}
     </main>
   );
 }
