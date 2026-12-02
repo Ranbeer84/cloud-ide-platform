@@ -6,6 +6,8 @@ import "@xterm/xterm/css/xterm.css";
 export interface TerminalProps {
   /** Full websocket URL to the sandbox-agent's PTY endpoint, e.g. "ws://localhost:32768/pty". */
   readonly wsUrl: string;
+  /** CSS height of the terminal area. Use "100%" inside a container that has a height. Defaults to "400px". */
+  readonly height?: string;
 }
 
 /** Messages the sandbox-agent sends back over the websocket. Mirrors ptyBridge.ts's ServerMessage. */
@@ -28,8 +30,15 @@ function isAgentMessage(value: unknown): value is AgentMessage {
  * container. This component owns exactly one websocket connection and one
  * xterm.js instance for its lifetime; both are torn down on unmount so a
  * page navigation can't leak either a socket or a rendered terminal.
+ *
+ * The socket is opened on the next tick rather than immediately. React
+ * StrictMode (development only) mounts, unmounts and re-mounts every effect;
+ * connecting at once would open a socket and close it again while it is still
+ * connecting, which makes the browser log a "closed before the connection was
+ * established" warning. A discarded effect run is cancelled before it ever
+ * creates a socket.
  */
-export function Terminal({ wsUrl }: TerminalProps): JSX.Element {
+export function Terminal({ wsUrl, height = "400px" }: TerminalProps): JSX.Element {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -49,48 +58,53 @@ export function Terminal({ wsUrl }: TerminalProps): JSX.Element {
     term.open(container);
     fitAddon.fit();
 
-    const socket = new WebSocket(wsUrl);
+    let socket: WebSocket | undefined;
 
     function sendResize(): void {
-      if (socket.readyState === WebSocket.OPEN) {
+      if (socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "resize", cols: term.cols, rows: term.rows }));
       }
     }
 
-    socket.addEventListener("open", () => {
-      term.writeln("Connected. Waiting for shell...");
-      sendResize();
-    });
+    const connectTimer = window.setTimeout(() => {
+      const ws = new WebSocket(wsUrl);
+      socket = ws;
 
-    socket.addEventListener("message", (event: MessageEvent<string>) => {
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (!isAgentMessage(parsed)) {
-        return;
-      }
-      if (parsed.type === "output") {
-        term.write(parsed.data);
-      } else if (parsed.type === "exit") {
-        term.writeln(`\r\n[process exited: code=${parsed.exitCode}]`);
-      } else {
-        term.writeln(`\r\n[error: ${parsed.message}]`);
-      }
-    });
+      ws.addEventListener("open", () => {
+        term.writeln("Connected. Waiting for shell...");
+        sendResize();
+      });
 
-    socket.addEventListener("close", () => {
-      term.writeln("\r\n[connection closed]");
-    });
+      ws.addEventListener("message", (event: MessageEvent<string>) => {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+        if (!isAgentMessage(parsed)) {
+          return;
+        }
+        if (parsed.type === "output") {
+          term.write(parsed.data);
+        } else if (parsed.type === "exit") {
+          term.writeln(`\r\n[process exited: code=${parsed.exitCode}]`);
+        } else {
+          term.writeln(`\r\n[error: ${parsed.message}]`);
+        }
+      });
 
-    socket.addEventListener("error", () => {
-      term.writeln("\r\n[connection error]");
-    });
+      ws.addEventListener("close", () => {
+        term.writeln("\r\n[connection closed]");
+      });
+
+      ws.addEventListener("error", () => {
+        term.writeln("\r\n[connection error]");
+      });
+    }, 0);
 
     const dataDisposable = term.onData((data) => {
-      if (socket.readyState === WebSocket.OPEN) {
+      if (socket?.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "input", data }));
       }
     });
@@ -102,12 +116,13 @@ export function Terminal({ wsUrl }: TerminalProps): JSX.Element {
     resizeObserver.observe(container);
 
     return () => {
+      window.clearTimeout(connectTimer);
       resizeObserver.disconnect();
       dataDisposable.dispose();
-      socket.close();
+      socket?.close();
       term.dispose();
     };
   }, [wsUrl]);
 
-  return <div ref={containerRef} style={{ width: "100%", height: "400px" }} />;
+  return <div ref={containerRef} style={{ width: "100%", height }} />;
 }
