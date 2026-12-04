@@ -9,7 +9,8 @@
     "dev:streaming": "pnpm --filter @live/streaming run dev",
     "dev:web": "pnpm --filter @live/web run dev",
     "typecheck": "pnpm -r run typecheck",
-    "lint:no-any": "! grep -RIn --include='*.ts' --include='*.tsx' -E '\\bany\\b' packages/shared-types/src"
+    "lint:no-any": "! grep -RIn --include='*.ts' --include='*.tsx' -E '\\bany\\b' packages/shared-types/src",
+    "e2e:host": "node phases/p11-host-workspace/e2e/host.e2e.mjs"
   },
   "devDependencies": {
     "typescript": "^5.5.4",

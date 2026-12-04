@@ -110,7 +110,8 @@ export function HostWorkspace({
   /** Changing this remounts the terminal, which opens a fresh shell. */
   const [terminalKey, setTerminalKey] = useState(0);
   const [bottomTab, setBottomTab] = useState<BottomTab>("terminal");
-  const [showShare, setShowShare] = useState(true);
+  /** The invite panel is a dropdown over the workspace, closed by default so it never pushes the editor down. */
+  const [showShare, setShowShare] = useState(false);
 
   const fsConnection = useFsEvents(endpoints.fsEventsUrl, {
     onEvent: (event) => {
@@ -133,7 +134,7 @@ export function HostWorkspace({
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", background: "#16181d", color: "#ddd", fontFamily: "sans-serif" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", padding: "0.4rem 0.75rem", borderBottom: "1px solid #2a2f3a" }}>
+      <div style={{ position: "relative", display: "flex", alignItems: "center", gap: "0.75rem", padding: "0.4rem 0.75rem", borderBottom: "1px solid #2a2f3a" }}>
         <strong>{session.topic}</strong>
         <span style={{ fontSize: 12, color: shareActive ? STATE_COLOR[session.state] : "#d7ba7d" }}>
           {shareActive ? session.state : "not shared"}
@@ -141,6 +142,11 @@ export function HostWorkspace({
         {shareActive && (
           <span style={{ fontSize: 12, color: "#999" }}>
             {viewers} {viewers === 1 ? "viewer" : "viewers"}
+          </span>
+        )}
+        {shareActive && (
+          <span style={{ fontSize: 12, color: "#999" }}>
+            Join code <strong style={{ fontFamily: "monospace", letterSpacing: "0.1em", color: "#ddd" }}>{session.code}</strong>
           </span>
         )}
         <span style={{ flex: 1 }} />
@@ -160,13 +166,12 @@ export function HostWorkspace({
         <button type="button" style={buttonStyle} onClick={handleEnd}>
           End session
         </button>
+        {shareActive && showShare && (
+          <div style={{ position: "absolute", top: "100%", right: "0.75rem", zIndex: 10, background: "#16181d", padding: "0.5rem", border: "1px solid #3a4150", borderRadius: 6, boxShadow: "0 8px 24px rgba(0,0,0,0.5)" }}>
+            <ShareLink code={session.code} viewerCount={session.viewerCount} topic={session.topic} />
+          </div>
+        )}
       </div>
-
-      {shareActive && showShare && (
-        <div style={{ padding: "0.5rem 0.75rem", borderBottom: "1px solid #2a2f3a" }}>
-          <ShareLink code={session.code} viewerCount={session.viewerCount} topic={session.topic} />
-        </div>
-      )}
 
       <div
         style={{
