@@ -39,6 +39,15 @@ export STREAMING_2_PORT="${P8_STREAM2_PORT:-4252}"
 export PROD_REDIS_PORT="${P8_REDIS_PORT:-6381}"
 export PROD_POSTGRES_PORT="${P8_POSTGRES_PORT:-5434}"
 export PROXY_CONTAINER_NAME="live-p8-traefik"
+# Traefik pools EVERY container with the live-streaming labels on live-network, whichever compose project it is in.
+# A real stack on this host (project live-prod, say) would otherwise join this run's streaming pool. Tell this run's
+# Traefik to skip streaming replicas that belong to any other project; everything else (sandboxes, previews) is routed
+# as before. P8_ISOLATE_TRAEFIK=0 turns this off.
+if [ "${P8_ISOLATE_TRAEFIK:-1}" = "1" ]; then
+  export TRAEFIK_DOCKER_CONSTRAINTS='!LabelRegex(`traefik.http.routers.live-streaming.rule`, `.+`) || Label(`com.docker.compose.project`, `'"${P8_PROJECT}"'`)'
+else
+  export TRAEFIK_DOCKER_CONSTRAINTS=""
+fi
 export REDIS_KEY_PREFIX="live-p8-verify:"
 export MAX_SESSIONS_PER_USER="10"
 export SESSION_IDLE_TIMEOUT_MS="600000"
@@ -308,8 +317,10 @@ list_foreign() {
   echo "$FOREIGN" | awk -F'|' '{ printf "    %s  (project: %s, %s)\n", $1, ($2 == "" ? "none" : $2), $3 }'
 }
 remove_foreign_hint() {
-  echo "  If they are on live-network they join the pool and break cross-replica joins. Remove them and run this again:"
+  echo "  If they are on live-network they join the pool and break cross-replica joins."
+  echo "  Do NOT remove them if they belong to a stack that is in use. If they are disposable, remove them and run this again:"
   echo "    docker rm -f $(echo "$FOREIGN" | cut -d'|' -f1 | tr '\n' ' ')"
+  echo "  (This run normally keeps them out of its pool by itself; P8_ISOLATE_TRAEFIK=0 disables that.)"
 }
 if [ -n "$POOL_SIZE" ]; then
   # Traefik's own answer is authoritative when it can be read.

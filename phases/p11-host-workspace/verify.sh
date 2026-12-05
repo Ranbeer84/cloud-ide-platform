@@ -16,6 +16,8 @@
 #   P11_SKIP_REGRESSION=1       skip step 1            P11_SKIP_BUILD=1           skip step 2 (already built)
 #   P11_SKIP_BROWSER_INSTALL=1  do not run `playwright install` (Chromium is already there; see P11_CHROMIUM_PATH)
 #   P11_PLAYWRIGHT_WITH_DEPS=1  also install Chromium's system libraries (needs root or passwordless sudo)
+#   PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=ms   idle timeout of the Chromium download (default here: 120000; Playwright's own: 30000)
+#   PLAYWRIGHT_DOWNLOAD_HOST=...                download Chromium from this mirror instead of Playwright's CDNs
 #   P11_CHROMIUM_PATH=...       use this Chromium binary         P11_HEADED=1       show the browser window
 #   P11_MONACO_DIR=...          a local copy of monaco-editor's `min` directory, for machines that cannot reach jsDelivr
 #   P11_ORCH_PORT (4111)  P11_STREAMING_PORT (4011)  P11_WEB_PORT (4173)  P11_TRAEFIK_PORT (80)
@@ -219,8 +221,29 @@ fi
 if [ "${P11_SKIP_BROWSER_INSTALL:-0}" = "1" ]; then
   note "SKIPPED playwright install (P11_SKIP_BROWSER_INSTALL=1)"
 else
-  pnpm exec playwright install chromium > "$LOG_DIR/playwright-install.log" 2>&1 \
-    || { tail -n 20 "$LOG_DIR/playwright-install.log"; fail "playwright install chromium"; }
+  # The download is ~200 MB from Playwright's CDNs. Playwright's own idle timeout is 30 s, which a VM with a slow or
+  # half-working route (a dead IPv6 path makes each connection attempt burn seconds before IPv4 is tried) can exceed
+  # before the first byte arrives. So: a longer timeout, IPv4 addresses tried first, and a few retries.
+  export PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT="${PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT:-120000}"
+  PW_INSTALLED=0
+  for PW_ATTEMPT in 1 2 3; do
+    if NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--dns-result-order=ipv4first" \
+      pnpm exec playwright install chromium >> "$LOG_DIR/playwright-install.log" 2>&1; then
+      PW_INSTALLED=1
+      break
+    fi
+    note "playwright install chromium failed (attempt ${PW_ATTEMPT} of 3)"
+    sleep 5
+  done
+  if [ "$PW_INSTALLED" != "1" ]; then
+    tail -n 20 "$LOG_DIR/playwright-install.log"
+    echo "  This host could not download Chromium. Check which Playwright hosts it can reach:"
+    echo "    curl -4 -sS -m 15 -o /dev/null -w '%{http_code}\\n' https://cdn.playwright.dev/"
+    echo "    curl -4 -sS -m 15 -o /dev/null -w '%{http_code}\\n' https://storage.googleapis.com/"
+    echo "  Then either set PLAYWRIGHT_DOWNLOAD_HOST to a mirror that works from here, or put a Chromium on the machine"
+    echo "  and run this with P11_SKIP_BROWSER_INSTALL=1 P11_CHROMIUM_PATH=/path/to/chromium."
+    fail "playwright install chromium"
+  fi
   pass "Chromium installed for Playwright"
 fi
 CHROMIUM_PATH="${P11_CHROMIUM_PATH:-}" node --input-type=module -e '
