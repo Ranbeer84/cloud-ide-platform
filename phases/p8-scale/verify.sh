@@ -279,6 +279,64 @@ echo
 # --------------------------------------------------------------------------
 # 4. Streaming replicas: Socket.IO over the Redis adapter, behind Traefik.
 # --------------------------------------------------------------------------
+# --- streaming pool check (begin) ---
+# Traefik puts EVERY running container that declares the service "live-streaming" on live-network into one pool,
+# whichever compose project it belongs to. A leftover replica from another stack would silently become a backend that
+# is not in this stack's Redis cluster: it reports the same node id and passes /health, but a viewer sent to it cannot
+# find the host's room. So ask this stack's own Traefik what it routes to before testing through it.
+streaming_pool_size() {
+  docker exec "$PROXY_CONTAINER_NAME" wget -qO- "http://127.0.0.1:9000/api/http/services/live-streaming@docker" 2> /dev/null \
+    | node -e 'let d = ""; process.stdin.on("data", (c) => (d += c)).on("end", () => { try { console.log((JSON.parse(d).loadBalancer.servers || []).length); } catch { console.log(""); } });'
+}
+foreign_streaming_containers() {
+  docker ps --filter "label=traefik.http.routers.live-streaming.rule" \
+    --format '{{.Names}}|{{.Label "com.docker.compose.project"}}|{{.Status}}' | awk -F'|' -v p="$P8_PROJECT" '$2 != p'
+}
+echo "== Phase 8 verify: the streaming load balancer's backends =="
+POOL_SIZE=""
+for ((i = 0; i < 30; i++)); do
+  POOL_SIZE="$(streaming_pool_size || true)"
+  case "$POOL_SIZE" in '' | *[!0-9]*) POOL_SIZE="" ;; esac
+  if [ -n "$POOL_SIZE" ] && [ "$POOL_SIZE" -ge 2 ]; then
+    break
+  fi
+  sleep 1
+done
+FOREIGN="$(foreign_streaming_containers || true)"
+list_foreign() {
+  echo "  These running containers carry the streaming router labels but belong to another compose project:"
+  echo "$FOREIGN" | awk -F'|' '{ printf "    %s  (project: %s, %s)\n", $1, ($2 == "" ? "none" : $2), $3 }'
+}
+remove_foreign_hint() {
+  echo "  If they are on live-network they join the pool and break cross-replica joins. Remove them and run this again:"
+  echo "    docker rm -f $(echo "$FOREIGN" | cut -d'|' -f1 | tr '\n' ' ')"
+}
+if [ -n "$POOL_SIZE" ]; then
+  # Traefik's own answer is authoritative when it can be read.
+  if [ "$POOL_SIZE" != "2" ]; then
+    echo "  This stack's Traefik routes streaming traffic to ${POOL_SIZE} backends, but the stack has exactly 2 replicas."
+    if [ -n "$FOREIGN" ]; then
+      list_foreign
+      remove_foreign_hint
+    fi
+    fail "the streaming load balancer has backends that are not part of this stack"
+  fi
+  pass "the streaming load balancer routes to exactly 2 backends"
+  if [ -n "$FOREIGN" ]; then
+    note "other stacks have containers with the streaming router labels, but they are not in this Traefik's pool:"
+    list_foreign
+  fi
+elif [ -n "$FOREIGN" ]; then
+  echo "  Could not read the backend list from Traefik's API, and other stacks have streaming containers running."
+  list_foreign
+  remove_foreign_hint
+  fail "the streaming load balancer may have backends that are not part of this stack"
+else
+  note "could not read the backend list from Traefik's API; the join check below still exposes foreign backends"
+fi
+echo
+# --- streaming pool check (end) ---
+
 echo "== Phase 8 verify: Socket.IO routing across streaming replicas =="
 STREAMING_A_URL="$S1" STREAMING_B_URL="$S2" STREAMING_LB_URL="$TRAEFIK_URL" STREAMING_LB_HOST="$STREAMING_HOST" \
   node phases/p8-scale/clusterCheck.mjs sockets || fail "cross-replica socket checks failed (see above)"
